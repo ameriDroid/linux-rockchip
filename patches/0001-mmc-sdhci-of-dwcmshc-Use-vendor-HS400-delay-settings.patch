@@ -1,0 +1,145 @@
+From 1089d5e1cc105e0864fecc0a36c5e10aacd4b7b9 Mon Sep 17 00:00:00 2001
+From: rippanda12 <panda@bredos.org>
+Date: Wed, 16 Dec 2026 22:22:49 +0200
+Subject: [PATCH] mmc: sdhci-of-dwcmshc: Use vendor HS400 delay settings on
+ RK3588
+
+Some eMMC modules fail under sustained writes on RK3588 in HS400 and
+HS400ES mode. With CQE on, the first symptom is "cqhci: spurious TCN",
+followed by CQE recovery loops. With CQE off, the controller reports a
+data CRC error (0x00200000), then the card stays busy and the block
+layer sees I/O errors. Data is lost. The same modules work in HS200,
+and work in HS400ES with the Rockchip 6.1 vendor kernel.
+
+Seen on the Indiedroid Nova (RK3588S) with 2021 Samsung eMMC modules
+(CUTB42 prv 0x02, BJTD4R prv 0x03). A 2023 Samsung module (AJTD4R prv
+0x06) works with both kernels, so the mainline settings leave too
+little margin on some board and module combinations.
+
+The vendor driver differs from mainline for RK3588 in HS400:
+
+ - every delay line (RXCLK, TXCLK, CMDOUT and STRBIN) is referenced to
+   the measured DLL lock value through DLL_TAP_VALUE_SEL
+ - the TX clock tap is 9 instead of 10
+ - the command output uses both clock edges instead of
+   DLL_CMDOUT_EN_SRC_CLK_NEG
+
+Add optional per-SoC fields to rockchip_pltfm_data for these and set
+them for RK3588 only, with the vendor values. Other SoCs keep their
+current behaviour.
+
+Signed-off-by: rippanda12 <panda@bredos.org>
+---
+ drivers/mmc/host/sdhci-of-dwcmshc.c | 51 ++++++++++++++++++++++++-----
+ 1 file changed, 43 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/mmc/host/sdhci-of-dwcmshc.c b/drivers/mmc/host/sdhci-of-dwcmshc.c
+index 636f6af..89cee71 100644
+--- a/drivers/mmc/host/sdhci-of-dwcmshc.c
++++ b/drivers/mmc/host/sdhci-of-dwcmshc.c
+@@ -117,6 +117,9 @@
+ #define DLL_CMDOUT_TAPNUM_FROM_SW	BIT(24)
+ #define DLL_CMDOUT_SRC_CLK_NEG		BIT(28)
+ #define DLL_CMDOUT_EN_SRC_CLK_NEG	BIT(29)
++#define DLL_CMDOUT_BOTH_CLK_EDGE	BIT(30)
++#define DLL_TAP_VALUE_SEL		BIT(25)
++#define DLL_TAP_VALUE_OFFSET		8
+ 
+ #define DLL_LOCK_WO_TMOUT(x) \
+ 	((((x) & DWCMSHC_EMMC_DLL_LOCKED) == DWCMSHC_EMMC_DLL_LOCKED) && \
+@@ -335,6 +338,16 @@ struct rockchip_pltfm_data {
+ 	 * - Revision 1: Implemented in all other Rockchip SoCs, including RK3576, RK3588, etc.
+ 	 */
+ 	int revision;
++	/*
++	 * Optional HS400 delay line settings. A zero tap number keeps the
++	 * revision default. With dll_tap_value_sel set, the delay lines are
++	 * referenced to the measured DLL lock value, as the vendor kernel does.
++	 */
++	u8 hs400_txclk_tapnum;
++	u8 hs400_cmdout_tapnum;
++	u8 strbin_tapnum;
++	bool hs400_cmdout_both_edge;
++	bool dll_tap_value_sel;
+ };
+ 
+ static void dwcmshc_enable_card_clk(struct sdhci_host *host)
+@@ -769,7 +782,8 @@ static void dwcmshc_rk3568_set_clock(struct sdhci_host *host, unsigned int clock
+ 	struct rk35xx_priv *priv = dwc_priv->priv;
+ 	const struct rockchip_pltfm_data *rockchip_pdata = to_pltfm_data(dwc_priv, rockchip);
+ 	u8 txclk_tapnum = DLL_TXCLK_TAPNUM_DEFAULT;
+-	u32 extra, reg;
++	u8 cmdout_tapnum, strbin_tapnum;
++	u32 extra, reg, tap_sel = 0;
+ 	int err;
+ 
+ 	host->mmc->actual_clock = 0;
+@@ -860,30 +874,46 @@ static void dwcmshc_rk3568_set_clock(struct sdhci_host *host, unsigned int clock
+ 		0x3 << 19;  /* post-change delay */
+ 	sdhci_writel(host, extra, dwc_priv->vendor_specific_area1 + DWCMSHC_EMMC_ATCTRL);
+ 
++	if (rockchip_pdata->dll_tap_value_sel) {
++		reg = sdhci_readl(host, DWCMSHC_EMMC_DLL_STATUS0);
++		tap_sel = DLL_TAP_VALUE_SEL |
++			  (((reg & 0xff) * 2) & 0xff) << DLL_TAP_VALUE_OFFSET;
++		sdhci_writel(host, DWCMSHC_EMMC_DLL_DLYENA | DLL_RXCLK_ORI_GATE | tap_sel,
++			     DWCMSHC_EMMC_DLL_RXCLK);
++	}
++
+ 	if (host->mmc->ios.timing == MMC_TIMING_MMC_HS200 ||
+ 	    host->mmc->ios.timing == MMC_TIMING_MMC_HS400)
+ 		txclk_tapnum = priv->txclk_tapnum;
+ 
+ 	if (rockchip_pdata->revision == 1 && host->mmc->ios.timing == MMC_TIMING_MMC_HS400) {
+-		txclk_tapnum = DLL_TXCLK_TAPNUM_90_DEGREES;
++		txclk_tapnum = rockchip_pdata->hs400_txclk_tapnum ?:
++			       DLL_TXCLK_TAPNUM_90_DEGREES;
++		cmdout_tapnum = rockchip_pdata->hs400_cmdout_tapnum ?:
++				DLL_CMDOUT_TAPNUM_90_DEGREES;
+ 
+ 		extra = DLL_CMDOUT_SRC_CLK_NEG |
+-			DLL_CMDOUT_EN_SRC_CLK_NEG |
++			(rockchip_pdata->hs400_cmdout_both_edge ?
++			 DLL_CMDOUT_BOTH_CLK_EDGE : DLL_CMDOUT_EN_SRC_CLK_NEG) |
+ 			DWCMSHC_EMMC_DLL_DLYENA |
+-			DLL_CMDOUT_TAPNUM_90_DEGREES |
+-			DLL_CMDOUT_TAPNUM_FROM_SW;
++			cmdout_tapnum |
++			DLL_CMDOUT_TAPNUM_FROM_SW |
++			tap_sel;
+ 		sdhci_writel(host, extra, DECMSHC_EMMC_DLL_CMDOUT);
+ 	}
+ 
+ 	extra = DWCMSHC_EMMC_DLL_DLYENA |
+ 		DLL_TXCLK_TAPNUM_FROM_SW |
+ 		DLL_RXCLK_NO_INVERTER << DWCMSHC_EMMC_DLL_RXCLK_SRCSEL |
+-		txclk_tapnum;
++		txclk_tapnum |
++		tap_sel;
+ 	sdhci_writel(host, extra, DWCMSHC_EMMC_DLL_TXCLK);
+ 
++	strbin_tapnum = rockchip_pdata->strbin_tapnum ?: DLL_STRBIN_TAPNUM_DEFAULT;
+ 	extra = DWCMSHC_EMMC_DLL_DLYENA |
+-		DLL_STRBIN_TAPNUM_DEFAULT |
+-		DLL_STRBIN_TAPNUM_FROM_SW;
++		strbin_tapnum |
++		DLL_STRBIN_TAPNUM_FROM_SW |
++		tap_sel;
+ 	sdhci_writel(host, extra, DWCMSHC_EMMC_DLL_STRBIN);
+ 
+ enable_clk:
+@@ -2182,6 +2212,11 @@ static const struct rockchip_pltfm_data sdhci_dwcmshc_rk3588_pdata = {
+ 		.postinit = dwcmshc_rk35xx_postinit,
+ 	},
+ 	.revision = 1,
++	.hs400_txclk_tapnum = 0x9,
++	.hs400_cmdout_tapnum = 0x8,
++	.strbin_tapnum = 0x4,
++	.hs400_cmdout_both_edge = true,
++	.dll_tap_value_sel = true,
+ };
+ 
+ static const struct dwcmshc_pltfm_data sdhci_dwcmshc_th1520_pdata = {
+-- 
+2.50.1 (Apple Git-155)
+

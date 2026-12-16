@@ -1,0 +1,50 @@
+name: Mainline test kernel (eMMC HS400)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ mainline-emmc-hs400 ]
+
+jobs:
+  build:
+    runs-on: [ self-hosted, debian-12, pkg ]
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential bison flex libssl-dev bc rsync kmod cpio \
+            xz-utils fakeroot debhelper libelf-dev dwarves python3 git gcc-aarch64-linux-gnu
+
+      - name: Checkout patches
+        uses: actions/checkout@v4
+        with:
+          path: patches-repo
+
+      - name: Get latest mainline
+        run: |
+          git clone --depth 1 https://github.com/torvalds/linux.git linux
+          git -C linux log -1 --format='mainline %h %s'
+
+      - name: Apply patches
+        run: |
+          cd linux
+          for p in ../patches-repo/patches/*.patch; do echo "applying $p"; git apply --verbose "$p"; done
+
+      - name: Build kernel packages
+        run: |
+          cd linux
+          if [ "$(uname -m)" != aarch64 ]; then export CROSS_COMPILE=aarch64-linux-gnu-; fi
+          export ARCH=arm64
+          make defconfig
+          ./scripts/config -e BTRFS_FS -e BTRFS_FS_POSIX_ACL -e MMC_SDHCI_OF_DWCMSHC
+          ./scripts/config --set-str LOCALVERSION "-emmc-hs400"
+          make olddefconfig
+          make -j"$(nproc)" bindeb-pkg
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: mainline-emmc-hs400
+          path: |
+            linux-image-*.deb
+            linux-headers-*.deb
