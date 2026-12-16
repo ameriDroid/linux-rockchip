@@ -7,13 +7,13 @@ on:
 
 jobs:
   build:
-    runs-on: [ self-hosted, debian-12, pkg ]
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Install dependencies
         run: |
           sudo apt-get update -y
           sudo apt-get install -y build-essential bison flex libssl-dev bc rsync kmod cpio \
-            xz-utils fakeroot debhelper libelf-dev dwarves python3 git gcc-aarch64-linux-gnu
+            xz-utils fakeroot debhelper libelf-dev dwarves python3 git
 
       - name: Checkout patches
         uses: actions/checkout@v4
@@ -36,7 +36,7 @@ jobs:
           if [ "$(uname -m)" != aarch64 ]; then export CROSS_COMPILE=aarch64-linux-gnu-; fi
           export ARCH=arm64
           make defconfig
-          ./scripts/config -e BTRFS_FS -e BTRFS_FS_POSIX_ACL -e MMC_SDHCI_OF_DWCMSHC
+          ./scripts/config -e BTRFS_FS -e BTRFS_FS_POSIX_ACL -e MMC_SDHCI_OF_DWCMSHC -d DEBUG_INFO -e DEBUG_INFO_NONE
           ./scripts/config --set-str LOCALVERSION "-emmc-hs400"
           make olddefconfig
           make -j"$(nproc)" bindeb-pkg
